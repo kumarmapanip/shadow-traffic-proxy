@@ -1,0 +1,20 @@
+Build  a proxy rthat serves customer traffic synchronously using a primary LLM mock endpoint, while safely firing an asynchronous shadow request to a candidate model
+and logging any mismatched outputs.
+
+Functional Expectations
+-----------------------
+- Synchronous Primary: Route POST requests to a simulated Primary LLM endpoint and return the response to the user immediately.
+- Async Shoadow Execution: Trigger a background request to a candidate LLM. Ensure the background request context survives even if the primary HTTP connection is closed.
+- Mismatch Logging: Compare the outputs of both models. If they differ, cleanly extract the JSON and log the mismatched payloads.
+
+Engineering Expectations:
+-------------------------
+- Architecture Flow Diagram: Map the API layer, the synchronous return path and the decoupled background context.
+- Context Management: Prove that the latency or failure of the background candidate model does not impact the primary response.
+- Testing: Unit tests for JSON extraction and comparison. Integration tests verifying the primary response stays fast.
+- CI/CD: A basic github actions pipeline.
+- Documentation: README covering setup and explaining how the background task is decoupled.
+
+Extensions and Next Steps:
+--------------------------
+- Metrics enpoint: Expose a `/metrics` endpoint showing the realtime match rate percentage

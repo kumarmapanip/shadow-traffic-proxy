@@ -1,0 +1,134 @@
+1. Framing the problem (2–3 min)
+Open with the one-sentence version: "This is a shadow-traffic proxy: clients talk to a proven primary LLM and get answers at full speed, while every request is silently replayed against a candidate model in the background, and any disagreement between the two is logged and counted."
+
+Why anyone builds this: you want to evaluate a new model on real production traffic without risking production. The two hard problems hiding inside it are:
+
+The lifecycle problem — in Go's net/http, the request context dies the moment the handler returns or the client disconnects. A naive background goroutine inherits that context and gets killed mid-flight. Making the shadow survive the request is the core technical question of the assessment.
+The isolation problem — the candidate might be slow, down, or garbage. None of that may ever leak into the client's latency or response.
+Everything in the design flows from those two constraints.
+
+2. Architecture and the life of a request (5 min)
+Walk the diagram in the README top to bottom. The flow for one POST /v1/chat/completions:
+
+Read and bound the body — http.MaxBytesReader caps it at 4 MiB so a malicious payload can't exhaust memory.
+Sanitize the request ID — a client-supplied X-Request-ID is kept only if it's ≤64 chars of [a-zA-Z0-9-_.]; otherwise we generate 8 random bytes hex-encoded. This gives log correlation without log injection.
+Synchronous primary call — forwarded on r.Context(), the client's own context. If the client hangs up, the primary call is cancelled with it — correct proxy behavior. Client headers (e.g. Authorization) are forwarded; hop-by-hop headers stripped.
+Launch the shadow — only if the primary returned 2xx, and only if a semaphore slot is free. This is a single go statement; the cost on the hot path is microseconds.
+Relay the response — status, end-to-end headers, body, byte-for-byte from the primary.
+Then the background half, entirely invisible to the client:
+
+Context re-rooting — the decoupling trick (detail in §4).
+Candidate call with its own independent SHADOW_TIMEOUT deadline.
+Extract → Compare → Record — pull JSON out of both raw outputs, compare semantically, and land the result in one of four metric buckets: match, mismatch (logged at WARN with both payloads), error, or dropped.
+Key sentence for the room: the client's latency is exactly the primary's latency — the only shadow-related work on the synchronous path is a channel-send and a goroutine spawn.
+
+3. File-by-file tour (8–10 min)
+cmd/proxy/main.go — wiring only, no business logic. Reads config from environment variables (LISTEN_ADDR, PRIMARY_URL, CANDIDATE_URL, SHADOW_TIMEOUT, MAX_SHADOWS), builds the metrics and server, registers three routes on Go 1.22 method-aware mux patterns (POST /v1/chat/completions, GET /metrics, GET /healthz), and delegates serving to a run function. run exists as a separate function specifically so shutdown ordering is testable — it serves until the stop channel closes, then drains in strict order: handlers first (via Shutdown, which returns only when in-flight handlers finish), then shadows (via s.Wait()). The order matters because a handler can launch a shadow at any point until it returns — draining shadows first could miss one launched a microsecond later.
+
+cmd/mockllm/main.go — a configurable stand-in for an LLM endpoint: -addr, -name, -delay, -payload. The delay honors client cancellation via select on r.Context().Done(), like a real server. This is how you demo the whole system live: run a 50ms primary answering {"answer": 1} and a 2s candidate answering a fenced ```json block with {"answer": 2}, then time curl the proxy and show ~60ms responses with a mismatch in the log.
+
+internal/proxy/proxy.go — the heart, ~250 lines. Contains Config, Server (HTTP client, metrics, logger, semaphore channel, WaitGroup), ServeHTTP (the synchronous path), launchShadow (cap enforcement), runShadow (the background pipeline), call (shared upstream POST helper used by both paths), copyHeaders (RFC 9110 hop-by-hop stripping), and the request-ID hygiene functions. The HTTP client's transport is tuned — MaxIdleConnsPerHost: 100 instead of the default 2, because all traffic funnels to exactly two upstreams and the default would churn TCP connections under load.
+
+internal/extract/extract.go — pure function JSON(string) (json.RawMessage, error). LLMs don't return clean JSON; they wrap it in markdown fences and prose. Extraction tries three strategies in order: (1) the whole output as-is, (2) the contents of a leading ``` fence, (3) the first balanced {...}/[...] region found by a scanner that is string- and escape-aware — so a } inside "use } carefully" doesn't corrupt the depth count. Returns the JSON compacted, or a sentinel ErrNoJSON.
+
+internal/compare/compare.go — pure function Equal(a, b json.RawMessage) bool. Semantic, not textual: it decodes both documents and re-encodes them (Go's encoding/json sorts map keys), then compares bytes. So key order and whitespace are ignored, but array order matters and 1 != 1.0. UseNumber keeps numbers as literals, so a 17-digit integer doesn't silently lose precision through float64.
+
+internal/metrics/metrics.go — four atomic.Int64 counters, lock-free, safe from N shadow goroutines concurrently. The struct itself implements http.Handler, so it is the /metrics endpoint. Snapshot computes match_rate_pct = matches / (matches + mismatches) × 100.
+
+.github/workflows/ci.yml — on every push/PR: gofmt check, go vet, build, and the full test suite with -race. The race detector is the important one given how concurrent this code is.
+
+README.md — architecture diagram, quickstart, config table, a dedicated section explaining the decoupling mechanism, and a "Deliberate engineering decisions" section that documents every judgment call.
+
+4. The design decisions (10–12 min — spend the most time here)
+The decoupling trick — your centerpiece
+
+proxy.go
+Lines 141-145
+// Decouple: WithoutCancel keeps context values (trace IDs) but drops
+// the caller's cancellation, and WithTimeout gives the shadow its own
+// independent deadline.
+ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), s.cfg.ShadowTimeout)
+defer cancel()
+Explain it in three layers. First the problem: r.Context() is cancelled when the handler returns or the connection drops, so a goroutine that inherits it dies with the request. Second the naive fix and its flaw: context.Background() also works, but throws away context values — trace IDs, request metadata. Third the actual fix: context.WithoutCancel (Go 1.21+) keeps the values while severing the cancellation chain, and WithTimeout puts a fresh, independent deadline on top so a hung candidate can't leak the goroutine forever. One line, and it's the precise idiom the Go team added for exactly this "fire-and-forget outliving the request" pattern.
+
+Drop, don't queue
+When MAX_SHADOWS concurrent shadows are in flight, new ones are dropped and counted, never queued. Rationale to state explicitly: shadow traffic is best-effort by definition — a comparison that runs minutes late has almost no value, and a queue would let candidate slowness accumulate unbounded memory and eventually backpressure something. Without the cap, a slow candidate accumulates roughly RPS × timeout goroutines — at 1000 RPS and the 10s default, that's 10,000 in-flight shadows. The semaphore is a buffered channel: non-blocking send to acquire, receive in a defer to release. Acquisition happens synchronously in the handler before the goroutine spawns, so the cap can never be overshot.
+
+Four-way outcome accounting
+Match / mismatch / error / dropped are separate buckets, and only match+mismatch enter the match rate. The argument: an error (candidate down, timeout, unextractable output) is not evidence the models disagree — it never reached a verdict. Lumping errors into mismatches would let an hour of candidate downtime tank the match rate and mislead whoever is deciding on promotion. This is a metrics-design judgment call, and it's the kind of thing interviewers probe.
+
+Only compare 2xx primaries
+If the primary returns a 502, we relay it faithfully to the client (we're a proxy, not a masquerade) but skip the shadow comparison — comparing an error body against a model answer is noise, not a model mismatch.
+
+Shutdown ordering
+On SIGTERM: stop accepting, drain handlers, then drain shadows, bounded by ShadowTimeout so it always terminates. The subtle bug this avoids: Shutdown causes Serve to return ErrServerClosed immediately, before in-flight handlers finish — so a Wait() placed right after Serve could see a WaitGroup count of zero while a handler was about to Add(1), and the process would exit while shadows were mid-comparison. That would silently lose comparisons. run waits for Shutdown to fully return before touching the shadow WaitGroup.
+
+Deliberate absences (say these out loud — they show judgment)
+No Client.Timeout on the HTTP client: the primary call is bounded by the caller's request context (the client decides how long it will wait — correct for a proxy), and the shadow by ShadowTimeout. A blanket timeout would be redundant and could cut long-but-legitimate LLM generations.
+Headers forwarded, hop-by-hop stripped: Authorization etc. reach both upstreams; Connection, Transfer-Encoding and friends don't, per RFC 9110 §7.6.1; Content-Length is left to net/http.
+Config via env vars: twelve-factor, container-friendly, no flag parsing to test.
+5. The test suite (8 min)
+Frame it as: "the tests verify the guarantees, not the implementation." Unit tests cover the two pure packages; integration tests attack each guarantee through a real HTTP stack (httptest servers on real sockets); everything runs under -race.
+
+internal/proxy/proxy_test.go — the integration layer:
+
+TestPrimaryLatencyUnaffectedBySlowCandidate — the graded requirement. 50ms primary vs a 1200ms candidate that is slow and divergent. Asserts the response arrives in under 1s (generous CI headroom over 50ms) with the primary's exact body, and then — after draining — that the mismatch was counted and logged with both payloads. One test proving latency isolation and mismatch logging end to end.
+TestShadowSurvivesCancelledRequestContext — the decoupling proof. Launches a shadow on an already-cancelled context and asserts the comparison still completes. Without WithoutCancel, this fails immediately.
+TestShadowConcurrencyCap — cap of 1, candidate gated on a channel so the first shadow provably holds the slot when the second request arrives; asserts exactly 1 dropped + 1 mismatch. Gating makes it deterministic rather than a timing-dependent flake.
+TestHeadersForwardedAndRelayed — primary returns 401 unless it sees Authorization: Bearer secret; also asserts a custom response header comes back to the client. Proves forwarding in both directions.
+TestPrimaryNon2xxSkipsComparison — 502 with a JSON error body is relayed verbatim, and metrics stay at zero.
+TestCandidateDownDoesNotAffectPrimary — candidate hard-down: client still gets 200, outcome counted as error, not mismatch.
+TestMatchingOutputsCounted — primary returns bare JSON, candidate returns the same JSON in a markdown fence; still a match. Exercises the full extract→compare pipeline through HTTP.
+TestPrimaryDownReturns502 — primary failure → 502 and no shadow activity.
+TestSanitizeRequestID — table test: valid IDs kept; empty, over-long, newline (log injection), space, = all replaced.
+cmd/proxy/main_test.go — TestRunDrainsHandlersThenShadows, the shutdown regression test. Fires SIGTERM-equivalent while a handler is mid-primary-call (300ms), asserts the in-flight request still gets its full 200 response, and that by the time run returns, that handler's shadow has already been counted. This pins the handlers-before-shadows drain ordering.
+
+internal/extract/extract_test.go — 16 table cases: clean object/array, fenced with and without a language tag, prose before/after, prose around a fence, braces inside JSON strings, escaped quotes inside strings, deep nesting, a fence containing garbage that falls through to the balanced scan, and the failure modes (empty, no JSON, unbalanced, unterminated string, {"a": [1, 2} mismatched brackets). The string-awareness cases are the ones to highlight — a naive brace-counter fails them.
+
+internal/compare/compare_test.go — key order ignored, whitespace ignored, array order significant, 1 vs 1.0 different, 9007199254740993 keeps precision (that's 2⁵³+1, the first integer float64 cannot represent — without UseNumber it would corrupt silently), string-vs-number type mismatch, invalid input on either side.
+
+internal/metrics/metrics_test.go — the rate math (2 matches, 1 mismatch, 1 error, 1 dropped → 66.67%, proving errors/drops are excluded) and the HTTP handler's JSON output.
+
+6. Requirements traceability (2 min — good closing slide)
+Requirement from notes.txt	Where it lives	Proven by
+Synchronous primary routing
+ServeHTTP in internal/proxy/proxy.go
+latency + header tests
+Async shadow surviving connection close
+runShadow — WithoutCancel + own timeout
+TestShadowSurvivesCancelledRequestContext
+Mismatch logging with clean JSON extraction
+internal/extract + internal/compare + WARN log with both payloads
+extract/compare tables + latency test's log assertion
+Architecture flow diagram
+README diagram (maps 1:1 to the code)
+—
+Context management / isolation proof
+detached context, semaphore cap, error bucket
+latency, cancelled-context, candidate-down tests
+Unit tests for extraction & comparison
+extract_test.go, compare_test.go
+26 table cases
+Integration tests for fast primary
+proxy_test.go
+TestPrimaryLatencyUnaffectedBySlowCandidate
+CI/CD
+.github/workflows/ci.yml
+gofmt, vet, build, -race tests
+README with decoupling explanation
+README.md §"How the background task is decoupled"
+—
+Extension: /metrics with realtime match rate
+internal/metrics (the counters are the handler)
+metrics tests
+7. Questions to be ready for, and known limitations
+Expect these, and it's stronger to raise the limitations yourself:
+
+"Why not context.Background()?" — Works for cancellation, loses context values (trace IDs). WithoutCancel keeps both properties you want.
+"Why drop shadows instead of queuing?" — Best-effort traffic; late comparisons are worthless; queues turn candidate slowness into unbounded memory.
+"What if the candidate needs different auth or a different request schema?" — Currently the identical body and headers are replayed; a request-transform hook per upstream is the natural extension.
+"What about streaming (SSE) responses?" — Out of scope; both paths buffer full bodies (4 MiB cap). Real LLM streaming would need incremental relay plus buffered capture for comparison.
+"Sampling?" — Currently 100% of 2xx traffic is shadowed, bounded by the cap. A sampling rate (shadow 1% of requests) is the obvious production knob and pairs naturally with the existing drop metric.
+Known small gaps, if pressed: forwarding a client's Accept-Encoding verbatim can hand the comparison gzipped bytes (would land in the error bucket — strip it in copyHeaders to fix); headers dynamically named in a Connection header aren't stripped; the 10s handler-drain timeout in run is hardcoded.
+Suggested 40-minute split
+Problem framing 3 min → architecture + request walk 6 min → file tour 8 min → design decisions 12 min → tests 8 min → traceability + limitations 3 min, leaving buffer for questions. If you run short on time, compress the file tour — the design-decisions section is where the depth shows, and the decoupling context line plus the shutdown-ordering story are the two moments worth slowing down for. A live demo with the two mocks and time curl (the README quickstart, ~2 min) is the strongest possible opener if the setting allows it.
